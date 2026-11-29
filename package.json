@@ -18,6 +18,11 @@
 	"extensionKind": [
 		"ui"
 	],
+	"capabilities": {
+  		"untrustedWorkspaces": {
+			"supported": true
+		}
+	},
 	"enabledApiProposals": [
 		"resolvers",
 		"contribViewsRemote"
