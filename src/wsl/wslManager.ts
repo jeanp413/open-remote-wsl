@@ -94,6 +94,31 @@ export class WSLManager {
         }
     }
 
+    startKeepAlive(distro: string, onExit?: () => void) {
+        // Block on stdin until closed so WSL keeps the distro alive while this window is open
+        const args = ['--distribution', distro, '--exec', '/bin/sh', '-c', 'while read _; do :; done'];
+        this.logger.trace(`Starting WSL keep-alive: ${wslBinary} ${args.join(' ')}`);
+
+        const cmd = cp.spawn(wslBinary, args, {
+            windowsHide: true,
+            stdio: ['pipe', 'ignore', 'ignore']
+        });
+
+        cmd.stdin?.on('error', () => { /* ignore */ });
+        cmd.once('error', (err) => {
+            this.logger.error(`Error running WSL keep-alive for distro "${distro}"`, err);
+            onExit?.();
+        });
+        cmd.once('exit', () => onExit?.());
+
+        return {
+            dispose: () => {
+                cmd.stdin?.end();
+                cmd.kill();
+            }
+        };
+    }
+
     async exec(cmd: string, args: string[], distro: string) {
         return this._runWSLCommand(['--distribution', distro, '--', cmd, ...args], 'utf8');
     }
@@ -121,7 +146,7 @@ export class WSLManager {
                 this.logger.error(`Error running WSL command: ${wslBinary} ${args.join(' ')}`, err);
                 reject(err);
             });
-            cmd.on('exit', (code, _signal) => {
+            cmd.on('close', (code, _signal) => {
                 resolve({ exitCode: code ?? 0 });
             });
         });

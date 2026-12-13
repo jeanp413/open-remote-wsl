@@ -14,6 +14,7 @@ export interface ServerInstallOptions {
     serverApplicationName: string;
     serverDataFolderName: string;
     serverDownloadUrlTemplate: string;
+    stalePort?: number;
 }
 
 export interface ServerInstallResult {
@@ -36,7 +37,7 @@ export class ServerInstallError extends Error {
 
 const DEFAULT_DOWNLOAD_URL_TEMPLATE = 'https://github.com/VSCodium/vscodium/releases/download/${version}.${release}/vscodium-reh-${os}-${arch}-${version}.${release}.tar.gz';
 
-export async function installCodeServer(wslManager: WSLManager, distroName: string, serverDownloadUrlTemplate: string | undefined, extensionIds: string[], envVariables: string[], logger: Log): Promise<ServerInstallResult> {
+export async function installCodeServer(wslManager: WSLManager, distroName: string, serverDownloadUrlTemplate: string | undefined, extensionIds: string[], envVariables: string[], logger: Log, stalePort?: number): Promise<ServerInstallResult> {
     const scriptId = crypto.randomBytes(12).toString('hex');
 
     const vscodeServerConfig = await getVSCodeServerConfig();
@@ -51,6 +52,7 @@ export async function installCodeServer(wslManager: WSLManager, distroName: stri
         serverApplicationName: vscodeServerConfig.serverApplicationName,
         serverDataFolderName: vscodeServerConfig.serverDataFolderName,
         serverDownloadUrlTemplate: serverDownloadUrlTemplate || vscodeServerConfig.serverDownloadUrlTemplate || DEFAULT_DOWNLOAD_URL_TEMPLATE,
+        stalePort,
     };
 
     const installServerScript = generateBashInstallScript(installOptions);
@@ -59,17 +61,8 @@ export async function installCodeServer(wslManager: WSLManager, distroName: stri
     // also replace single quotes (') within the script with ('\'') as there's no quoting within single quotes, see https://unix.stackexchange.com/a/24676
     const resp = await wslManager.exec('bash', ['-c', `'${installServerScript.replace(/'/g, `'\\''`)}'`], distroName);
 
-    const endScriptRegex = new RegExp(`${scriptId}: Server installation script done`, 'm');
-    const commandOutput = await Promise.race([
-        resp.exitPromise.then(result => ({ stdout: resp.stdout, stderr: resp.stderr, exitCode: result.exitCode })),
-        new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
-            resp.onStdoutData(buffer => {
-                if (endScriptRegex.test(buffer.toString('utf8'))) {
-                    resolve({ stdout: resp.stdout, stderr: resp.stderr, exitCode: 0 });
-                }
-            });
-        })
-    ]);
+    const { exitCode: commandExitCode } = await resp.exitPromise;
+    const commandOutput = { stdout: resp.stdout, stderr: resp.stderr, exitCode: commandExitCode };
 
     if (commandOutput.exitCode) {
         logger.trace('Server install command stderr:', commandOutput.stderr);
@@ -129,7 +122,7 @@ function parseServerInstallOutput(str: string, scriptId: string): { [k: string]:
     return resultMap;
 }
 
-function generateBashInstallScript({ id, quality, version, commit, release, extensionIds, envVariables, serverApplicationName, serverDataFolderName, serverDownloadUrlTemplate }: ServerInstallOptions) {
+function generateBashInstallScript({ id, quality, version, commit, release, extensionIds, envVariables, serverApplicationName, serverDataFolderName, serverDownloadUrlTemplate, stalePort }: ServerInstallOptions) {
     const extensions = extensionIds.map(id => '--install-extension ' + id).join(' ');
     return `
 # Server installation script
@@ -150,6 +143,8 @@ SERVER_SCRIPT="$SERVER_DIR/bin/$SERVER_APP_NAME"
 SERVER_LOGFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.log"
 SERVER_PIDFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.pid"
 SERVER_TOKENFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.token"
+SERVER_LOCKFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.lock"
+SERVER_STALE_PORT="${stalePort ?? ''}"
 SERVER_OS=
 SERVER_ARCH=
 SERVER_CONNECTION_TOKEN=
@@ -224,6 +219,15 @@ if [[ ! -d $SERVER_DIR ]]; then
     fi
 fi
 
+# Serialize concurrent installs and server startups across windows
+if command -v flock > /dev/null 2>&1; then
+    exec 9>"$SERVER_LOCKFILE"
+    if ! flock -w 120 9; then
+        echo "Error acquiring server lock $SERVER_LOCKFILE"
+        print_install_results_and_exit 1
+    fi
+fi
+
 SERVER_DOWNLOAD_URL="$(echo "${serverDownloadUrlTemplate.replace(/\$\{/g, '\\${')}" | sed "s/\\\${quality}/$DISTRO_QUALITY/g" | sed "s/\\\${version}/$DISTRO_VERSION/g" | sed "s/\\\${commit}/$DISTRO_COMMIT/g" | sed "s/\\\${os}/$SERVER_OS/g" | sed "s/\\\${arch}/$SERVER_ARCH/g" | sed "s/\\\${release}/$DISTRO_VSCODIUM_RELEASE/g")"
 
 # Check if server script is already installed
@@ -275,6 +279,16 @@ else
     SERVER_RUNNING_PROCESS="$(ps -o pid,args -A | grep $SERVER_SCRIPT | grep -v grep)"
 fi
 
+# Restart server if its port is unreachable from Windows
+if [[ -n $SERVER_RUNNING_PROCESS && -n $SERVER_STALE_PORT ]]; then
+    CURRENT_PORT="$(grep -m 1 -E 'Extension host agent listening on .+' $SERVER_LOGFILE 2>/dev/null | sed 's/Extension host agent listening on //')"
+    if [[ -z $CURRENT_PORT || $CURRENT_PORT == $SERVER_STALE_PORT ]]; then
+        echo "Restarting unreachable server (port=$CURRENT_PORT)"
+        kill "$(echo "$SERVER_RUNNING_PROCESS" | awk '{print $1}')" 2>/dev/null
+        SERVER_RUNNING_PROCESS=""
+    fi
+fi
+
 if [[ -z $SERVER_RUNNING_PROCESS ]]; then
     if [[ -f $SERVER_LOGFILE ]]; then
         rm $SERVER_LOGFILE
@@ -283,12 +297,13 @@ if [[ -z $SERVER_RUNNING_PROCESS ]]; then
         rm $SERVER_TOKENFILE
     fi
 
+    touch $SERVER_LOGFILE
     touch $SERVER_TOKENFILE
     chmod 600 $SERVER_TOKENFILE
     SERVER_CONNECTION_TOKEN="${crypto.randomUUID()}"
     echo $SERVER_CONNECTION_TOKEN > $SERVER_TOKENFILE
 
-    $SERVER_SCRIPT --start-server --host=127.0.0.1 $SERVER_LISTEN_FLAG $SERVER_INITIAL_EXTENSIONS --connection-token-file $SERVER_TOKENFILE --telemetry-level off --use-host-proxy --disable-websocket-compression --without-browser-env-var --enable-remote-auto-shutdown --accept-server-license-terms &> $SERVER_LOGFILE &
+    setsid $SERVER_SCRIPT --start-server --host=127.0.0.1 $SERVER_LISTEN_FLAG $SERVER_INITIAL_EXTENSIONS --connection-token-file $SERVER_TOKENFILE --telemetry-level off --use-host-proxy --disable-websocket-compression --without-browser-env-var --enable-remote-auto-shutdown --accept-server-license-terms </dev/null &>$SERVER_LOGFILE 9>&- &
     echo $! > $SERVER_PIDFILE
 else
     echo "Server script is already running $SERVER_SCRIPT"
@@ -302,7 +317,7 @@ else
 fi
 
 if [[ -f $SERVER_LOGFILE ]]; then
-    for i in {1..5}; do
+    for i in {1..30}; do
         LISTENING_ON="$(cat $SERVER_LOGFILE | grep -E 'Extension host agent listening on .+' | sed 's/Extension host agent listening on //')"
         if [[ -n $LISTENING_ON ]]; then
             break
@@ -319,30 +334,6 @@ else
     print_install_results_and_exit 1
 fi
 
-# Finish server setup and keep script running
-if [[ -z $SERVER_RUNNING_PROCESS ]]; then
-    echo "${id}: start"
-    echo "exitCode==0=="
-    echo "listeningOn==$LISTENING_ON=="
-    echo "connectionToken==$SERVER_CONNECTION_TOKEN=="
-    echo "logFile==$SERVER_LOGFILE=="
-    echo "osReleaseId==$OS_RELEASE_ID=="
-    echo "arch==$ARCH=="
-    echo "platform==$PLATFORM=="
-    echo "tmpDir==$TMP_DIR=="
-    ${envVariables.map(envVar => `echo "${envVar}==$${envVar}=="`).join('\n')}
-    echo "${id}: end"
-
-    echo "${id}: Server installation script done"
-
-    SERVER_PID="$(cat $SERVER_PIDFILE)"
-    SERVER_RUNNING_PROCESS="$(ps -o pid,args -p $SERVER_PID | grep $SERVER_SCRIPT)"
-    while [[ -n $SERVER_RUNNING_PROCESS ]]; do
-        sleep 300;
-        SERVER_RUNNING_PROCESS="$(ps -o pid,args -p $SERVER_PID | grep $SERVER_SCRIPT)"
-    done
-else
-    print_install_results_and_exit 0
-fi
+print_install_results_and_exit 0
 `;
 }
