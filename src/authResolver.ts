@@ -32,6 +32,7 @@ class Tunnel implements vscode.Tunnel {
 export class RemoteWSLResolver implements vscode.RemoteAuthorityResolver, vscode.Disposable {
 
     private labelFormatterDisposable: vscode.Disposable | undefined;
+    private keepAliveDisposable: vscode.Disposable | undefined;
 
     constructor(
         private readonly wslManager: WSLManager,
@@ -58,6 +59,8 @@ export class RemoteWSLResolver implements vscode.RemoteAuthorityResolver, vscode
             cancellable: false
         }, async () => {
             try {
+                this.ensureKeepAlive(distroName);
+
                 const installResult = await installCodeServer(this.wslManager, distroName, serverDownloadUrlTemplate, [], [], this.logger);
 
                 this.labelFormatterDisposable?.dispose();
@@ -79,6 +82,8 @@ export class RemoteWSLResolver implements vscode.RemoteAuthorityResolver, vscode
 
                 // Initial connection
                 if (context.resolveAttempt === 1) {
+                    this.keepAliveDisposable?.dispose();
+                    this.keepAliveDisposable = undefined;
                     this.logger.show();
 
                     const closeRemote = 'Close Remote';
@@ -110,7 +115,21 @@ export class RemoteWSLResolver implements vscode.RemoteAuthorityResolver, vscode
         );
     }
 
+    private ensureKeepAlive(distroName: string) {
+        if (this.keepAliveDisposable) {
+            return;
+        }
+
+        const disposable = this.wslManager.startKeepAlive(distroName, () => {
+            if (this.keepAliveDisposable === disposable) {
+                this.keepAliveDisposable = undefined;
+            }
+        });
+        this.keepAliveDisposable = disposable;
+    }
+
     dispose() {
         this.labelFormatterDisposable?.dispose();
+        this.keepAliveDisposable?.dispose();
     }
 }
