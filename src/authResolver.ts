@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import Log from './common/logger';
+import { isPortReachable } from './common/ports';
 import { installCodeServer, ServerInstallError } from './serverSetup';
 import { WSLManager } from './wsl/wslManager';
 
@@ -61,7 +62,12 @@ export class RemoteWSLResolver implements vscode.RemoteAuthorityResolver, vscode
             try {
                 this.ensureKeepAlive(distroName);
 
-                const installResult = await installCodeServer(this.wslManager, distroName, serverDownloadUrlTemplate, [], [], this.logger);
+                let installResult = await installCodeServer(this.wslManager, distroName, serverDownloadUrlTemplate, [], [], this.logger);
+
+                if (!await isPortReachable('127.0.0.1', installResult.listeningOn)) {
+                    this.logger.info(`WSL server port ${installResult.listeningOn} is not reachable from Windows, restarting server...`);
+                    installResult = await installCodeServer(this.wslManager, distroName, serverDownloadUrlTemplate, [], [], this.logger, installResult.listeningOn);
+                }
 
                 this.labelFormatterDisposable?.dispose();
                 this.labelFormatterDisposable = vscode.workspace.registerResourceLabelFormatter({
@@ -96,10 +102,10 @@ export class RemoteWSLResolver implements vscode.RemoteAuthorityResolver, vscode
                     }
                 }
 
-                if (e instanceof ServerInstallError || !(e instanceof Error)) {
+                if (context.resolveAttempt === 1 && (e instanceof ServerInstallError || !(e instanceof Error))) {
                     throw vscode.RemoteAuthorityResolverError.NotAvailable(e instanceof Error ? e.message : String(e));
                 } else {
-                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(e.message);
+                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(e instanceof Error ? e.message : String(e));
                 }
             }
         });

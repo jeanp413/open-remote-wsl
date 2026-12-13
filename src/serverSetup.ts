@@ -14,6 +14,7 @@ export interface ServerInstallOptions {
     serverApplicationName: string;
     serverDataFolderName: string;
     serverDownloadUrlTemplate: string;
+    stalePort?: number;
 }
 
 export interface ServerInstallResult {
@@ -36,7 +37,7 @@ export class ServerInstallError extends Error {
 
 const DEFAULT_DOWNLOAD_URL_TEMPLATE = 'https://github.com/VSCodium/vscodium/releases/download/${version}.${release}/vscodium-reh-${os}-${arch}-${version}.${release}.tar.gz';
 
-export async function installCodeServer(wslManager: WSLManager, distroName: string, serverDownloadUrlTemplate: string | undefined, extensionIds: string[], envVariables: string[], logger: Log): Promise<ServerInstallResult> {
+export async function installCodeServer(wslManager: WSLManager, distroName: string, serverDownloadUrlTemplate: string | undefined, extensionIds: string[], envVariables: string[], logger: Log, stalePort?: number): Promise<ServerInstallResult> {
     const scriptId = crypto.randomBytes(12).toString('hex');
 
     const vscodeServerConfig = await getVSCodeServerConfig();
@@ -51,6 +52,7 @@ export async function installCodeServer(wslManager: WSLManager, distroName: stri
         serverApplicationName: vscodeServerConfig.serverApplicationName,
         serverDataFolderName: vscodeServerConfig.serverDataFolderName,
         serverDownloadUrlTemplate: serverDownloadUrlTemplate || vscodeServerConfig.serverDownloadUrlTemplate || DEFAULT_DOWNLOAD_URL_TEMPLATE,
+        stalePort,
     };
 
     const installServerScript = generateBashInstallScript(installOptions);
@@ -120,7 +122,7 @@ function parseServerInstallOutput(str: string, scriptId: string): { [k: string]:
     return resultMap;
 }
 
-function generateBashInstallScript({ id, quality, version, commit, release, extensionIds, envVariables, serverApplicationName, serverDataFolderName, serverDownloadUrlTemplate }: ServerInstallOptions) {
+function generateBashInstallScript({ id, quality, version, commit, release, extensionIds, envVariables, serverApplicationName, serverDataFolderName, serverDownloadUrlTemplate, stalePort }: ServerInstallOptions) {
     const extensions = extensionIds.map(id => '--install-extension ' + id).join(' ');
     return `
 # Server installation script
@@ -142,6 +144,7 @@ SERVER_LOGFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.log"
 SERVER_PIDFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.pid"
 SERVER_TOKENFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.token"
 SERVER_LOCKFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.lock"
+SERVER_STALE_PORT="${stalePort ?? ''}"
 SERVER_OS=
 SERVER_ARCH=
 SERVER_CONNECTION_TOKEN=
@@ -274,6 +277,16 @@ if [[ -f $SERVER_PIDFILE ]]; then
     SERVER_RUNNING_PROCESS="$(ps -o pid,args -p $SERVER_PID | grep $SERVER_SCRIPT)"
 else
     SERVER_RUNNING_PROCESS="$(ps -o pid,args -A | grep $SERVER_SCRIPT | grep -v grep)"
+fi
+
+# Restart server if its port is unreachable from Windows
+if [[ -n $SERVER_RUNNING_PROCESS && -n $SERVER_STALE_PORT ]]; then
+    CURRENT_PORT="$(grep -m 1 -E 'Extension host agent listening on .+' $SERVER_LOGFILE 2>/dev/null | sed 's/Extension host agent listening on //')"
+    if [[ -z $CURRENT_PORT || $CURRENT_PORT == $SERVER_STALE_PORT ]]; then
+        echo "Restarting unreachable server (port=$CURRENT_PORT)"
+        kill "$(echo "$SERVER_RUNNING_PROCESS" | awk '{print $1}')" 2>/dev/null
+        SERVER_RUNNING_PROCESS=""
+    fi
 fi
 
 if [[ -z $SERVER_RUNNING_PROCESS ]]; then

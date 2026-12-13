@@ -1,4 +1,5 @@
 import * as net from 'net';
+import { timeout } from './async';
 
 /**
  * Finds a random unused port assigned by the operating system. Will reject in case no free port can be found.
@@ -126,4 +127,28 @@ function dispose(socket: net.Socket): void {
 	} catch (error) {
 		console.error(error); // otherwise this error would get lost in the callback chain
 	}
+}
+
+function canConnect(host: string, port: number, timeoutMs: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const socket = net.createConnection({ host, port });
+		const done = (ok: boolean) => {
+			socket.destroy();
+			resolve(ok);
+		};
+		socket.setTimeout(timeoutMs);
+		socket.once('connect', () => done(true));
+		socket.once('timeout', () => done(false));
+		socket.once('error', () => done(false));
+	});
+}
+
+export async function isPortReachable(host: string, port: number, retries = 5, retryDelayMs = 200): Promise<boolean> {
+	for (let i = 0; i < retries; i++) {
+		if (await canConnect(host, port, 1000)) {
+			return true;
+		}
+		await timeout(retryDelayMs);
+	}
+	return false;
 }
